@@ -1,6 +1,6 @@
 from pathlib import Path
 from PIL import Image, ImageDraw
-import json, zipfile, random, shutil
+import json, zipfile, random, shutil, uuid
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "build" / "Dreamy-Survival"
@@ -483,8 +483,36 @@ def validate_pack():
     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
     terrain_data = json.loads(terrain_path.read_text(encoding="utf-8"))
     items_data = json.loads(items_path.read_text(encoding="utf-8"))
-    if manifest_data.get("format_version") != 2 or not manifest_data.get("header", {}).get("uuid"):
-        raise ValueError("manifest.json is missing a valid resource-pack header")
+    if manifest_data.get("format_version") != 2:
+        raise ValueError("manifest.json must use Bedrock manifest format_version 2")
+    header = manifest_data.get("header", {})
+    modules = manifest_data.get("modules", [])
+    if not header.get("name") or not header.get("description"):
+        raise ValueError("manifest.json header must include name and description")
+    try:
+        header_uuid = str(uuid.UUID(header.get("uuid", "")))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("manifest.json header UUID is missing or invalid") from exc
+    if not isinstance(header.get("version"), list) or len(header["version"]) != 3:
+        raise ValueError("manifest.json header version must be a three-part array")
+    if not modules:
+        raise ValueError("manifest.json must declare at least one module")
+    seen_uuids = {header_uuid}
+    for module in modules:
+        if module.get("type") != "resources":
+            raise ValueError("Every module in this pack must have type 'resources'")
+        try:
+            module_uuid = str(uuid.UUID(module.get("uuid", "")))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ValueError("A resource module UUID is missing or invalid") from exc
+        if module_uuid in seen_uuids:
+            raise ValueError("Manifest header and module UUIDs must be unique")
+        seen_uuids.add(module_uuid)
+        if module.get("version") != header.get("version"):
+            raise ValueError("Manifest header and module versions must match")
+    min_engine = header.get("min_engine_version")
+    if not isinstance(min_engine, list) or len(min_engine) != 3 or not all(isinstance(v, int) for v in min_engine):
+        raise ValueError("manifest.json min_engine_version must be a three-integer array")
     for atlas_name, atlas_data, folder in (
         ("terrain", terrain_data, "blocks"),
         ("items", items_data, "items"),
@@ -521,13 +549,21 @@ def validate_pack():
                 raise ValueError(f"Unexpected texture dimensions for {relative_path}: {image.size}, expected {expected_size}")
 
     with zipfile.ZipFile(archive, "r") as z:
+        members = z.namelist()
         bad_member = z.testzip()
         if bad_member:
             raise ValueError(f"Corrupt file in .mcpack archive: {bad_member}")
-        names = set(z.namelist())
+        if len(members) != len(set(members)):
+            raise ValueError(".mcpack archive contains duplicate file paths")
+        names = set(members)
         for required in ("manifest.json", "pack_icon.png", "textures/terrain_texture.json", "textures/item_texture.json"):
             if required not in names:
-                raise ValueError(f".mcpack is missing required entry: {required}")
+                raise ValueError(f".mcpack is missing required root entry: {required}")
+        if any(name.startswith("/") or ".." in Path(name).parts for name in members):
+            raise ValueError(".mcpack contains an unsafe archive path")
+        archived_manifest = json.loads(z.read("manifest.json").decode("utf-8"))
+        if archived_manifest != manifest_data:
+            raise ValueError("The manifest inside .mcpack differs from the validated source manifest")
         expected_names = {p.relative_to(OUT).as_posix() for p in OUT.rglob("*") if p.is_file()}
         if names != expected_names:
             raise ValueError("Archive contents do not match generated pack files")
